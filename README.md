@@ -1,83 +1,126 @@
-# Pipeline MLOps explicable pour le risque cardiaque
+# Heart MLOps · Prédiction cardiaque explicable
 
-Mini-projet ENSAM Rabat · MLOps et Cloud computing. Le modèle estime la probabilité de la présence d'une maladie cardiaque dans le jeu Cleveland. Il s'agit d'un prototype pédagogique.
+Mini-projet MLOps et Cloud Computing · ENSAM Rabat
 
-## Démarrage en trois commandes
+Un pipeline local entraîne un modèle XGBoost sur le jeu UCI Cleveland, sert ses prédictions avec FastAPI et explique chaque résultat avec TreeSHAP. Le modèle et son explainer sont enregistrés dans le même run MLflow. Le monitoring compare les distributions des contributions SHAP entre un lot de référence et un lot soumis à une dérive simulée.
 
-Décompresser l'archive, ouvrir le dossier `heart-mlops` dans VS Code et ouvrir un terminal **PowerShell**. Avec Python 3.11 installé, créer l'environnement une fois avec `py -3.11 -m venv .venv`. Les commandes suivantes utilisent directement son interpréteur.
+| Fonction | Ce que la démonstration permet de vérifier |
+|---|---|
+| Traçabilité | Le `run_id` renvoyé par l’API relie une prédiction au modèle, à l’explainer, aux paramètres et à l’empreinte du jeu de données. |
+| Explicabilité | Le graphique global classe les variables par contribution absolue moyenne. L’API donne les trois contributions signées les plus fortes pour une observation. |
+| Surveillance | Les rapports comparent un scénario témoin et un scénario perturbé à l’aide du PSI et du test de Kolmogorov–Smirnov (KS). |
+| Reproductibilité | Le jeu de données est inclus, les dépendances principales sont épinglées et les étapes d’entraînement, de test et de monitoring peuvent être reproduites après clonage. |
+
+## Démarrage rapide
+
+Depuis la page GitHub du projet, copier l’URL HTTPS via **Code**, puis lancer les commandes ci-dessous en remplaçant l’exemple par l’URL du dépôt. Le nom après l’URL fixe le dossier de destination. Si le dépôt est privé, le compte GitHub utilisé doit y avoir accès.
+
+```bash
+git clone https://github.com/COMPTE/DEPOT.git heart-mlops
+cd heart-mlops
+```
+ Utiliser **Python 3.12**. L’installation des dépendances nécessite une connexion Internet. Le pipeline s’exécute localement, sans compte MLflow ni clé API.
+
+### Windows · PowerShell
 
 ```powershell
+py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 .\.venv\Scripts\python.exe train.py
-.\.venv\Scripts\python.exe -m uvicorn app:app --host 127.0.0.1 --port 8000
-```
-
-Sur Linux ou macOS, créer l'environnement avec `python3.11 -m venv .venv` puis utiliser `./.venv/bin/python` dans les commandes. Le dataset est inclus.
-
-### Démonstration
-
-Garder le serveur ouvert. Depuis un second terminal, à la racine du projet :
-
-```powershell
-Invoke-RestMethod http://127.0.0.1:8000/health
-Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/predict -ContentType "application/json" -InFile .\examples\patient.json | ConvertTo-Json -Depth 5
 .\.venv\Scripts\python.exe -m pytest -q
 .\.venv\Scripts\python.exe -m monitoring.drift_report
-Start-Process .\reports\shap_drift.html
-Start-Process .\reports\holdout_performance.html
 ```
 
-Swagger permet aussi de coller le contenu de `examples/patient.json` et d'essayer `POST /predict`. [Ouvrir Swagger](http://127.0.0.1:8000/docs).
+Si Python 3.12 est géré par `uv`, la première commande peut être remplacée par `uv venv --python 3.12 --seed .venv`.
 
-Dans un troisième terminal, lancer l'interface MLflow à la racine du projet puis ouvrir l'expérience `heart-xai`.
+### Linux et macOS
+
+```bash
+python3.12 -m venv .venv
+./.venv/bin/python -m pip install -r requirements.txt
+./.venv/bin/python train.py
+./.venv/bin/python -m pytest -q
+./.venv/bin/python -m monitoring.drift_report
+```
+
+L’entraînement crée un run dans `mlflow.db` et affiche son identifiant. Les tests doivent se terminer avec `3 passed`. La dernière commande génère les rapports dans `reports/`. Les fichiers générés sont ignorés par Git et recréés à partir du code et des données du dépôt.
+
+## Parcours de démonstration
+
+### 1. Examiner le run dans MLflow
+
+Garder le terminal ouvert après avoir lancé la commande correspondant au système.
 
 ```powershell
 .\.venv\Scripts\python.exe -m mlflow ui --backend-store-uri sqlite:///mlflow.db --host 127.0.0.1 --port 5000
 ```
 
-[Ouvrir MLflow](http://127.0.0.1:5000).
+```bash
+./.venv/bin/python -m mlflow ui --backend-store-uri sqlite:///mlflow.db --host 127.0.0.1 --port 5000
+```
 
-## Déroulement du pipeline
+Ouvrir [MLflow](http://127.0.0.1:5000), sélectionner **heart-xai**, puis ouvrir le run affiché par `train.py`. Vérifier les métriques et, dans **Artifacts**, ouvrir `global/summary.png`. Le fichier `explainer/tree_explainer.pkl` est l’explainer sauvegardé avec ce run. Le modèle `heart-xgboost` figure aussi dans **Models**.
 
-1. **Données.** Le fichier Cleveland contient 303 observations, 13 entrées et une cible `num`. On transforme `num > 0` en classe positive. Les `?` deviennent des valeurs manquantes gérées nativement par XGBoost. Le split stratifié sépare entraînement, référence SHAP et test. Les codes catégoriels d'origine sont conservés pour garder une entrée numérique commune. Le modèle peut donc apprendre des coupures sur ces codes, une limite de cette représentation.
-2. **Entraînement.** XGBoost apprend sur le premier lot. MLflow trace paramètres, empreinte du fichier de données, métriques du test, modèle et explainer. Le modèle reçoit une version dans le Registry. L'explainer est enregistré avec le modèle sous le même identifiant de run, qui permet de retrouver la paire exacte. Avec les versions épinglées, la sérialisation native SHAP échoue sur le `TreeEnsemble` de XGBoost. Le pipeline enregistre donc le `TreeExplainer` avec Cloudpickle comme artefact MLflow. Charger cet artefact uniquement depuis le stockage de confiance du projet. Le résumé global classe les variables selon leur moyenne de `|SHAP|` sur le lot de référence.
-3. **Prédiction.** FastAPI charge la paire du dernier run terminé au démarrage. Pour fixer une version, définir `$env:HEART_RUN_ID = "<run_id>"` avant de lancer l'API ou le monitoring. Le rapport accepte aussi `--run-id <run_id>`. `/predict` fournit la probabilité de la classe positive, la classe au seuil 0,5, le run et les trois contributions les plus fortes en valeur absolue. Un SHAP positif pousse le score du modèle vers la classe 1. Les contributions et la valeur de base sont en log-odds. Avec toutes les contributions, on retrouve la probabilité en appliquant la sigmoïde à leur somme avec la valeur de base. `ca` et `thal` acceptent `null`.
-4. **CI.** GitHub Actions entraîne le modèle sur un stockage MLflow temporaire. Le test vérifie les valeurs SHAP après rechargement, l'ordre du top 3 et la cohérence entre la somme des contributions et la probabilité. Deux autres tests couvrent l'API et le monitoring.
-5. **Monitoring.** Le scénario témoin compare les SHAP de référence au lot de test intact. Le scénario perturbé modifie `thalach` et `oldpeak` dans une copie du lot, puis recalcule les SHAP. Les CSV donnent le PSI et le test KS par variable. Les rapports Evidently montrent la dérive des contributions et la performance sur le lot intact.
+### 2. Envoyer une prédiction à l’API
 
-## Lire les résultats
+Ouvrir un deuxième terminal à la racine du projet et lancer la commande correspondant au système.
 
-| Fichier ou artefact | Contenu |
+```powershell
+.\.venv\Scripts\python.exe -m uvicorn app:app --host 127.0.0.1 --port 8000
+```
+
+```bash
+./.venv/bin/python -m uvicorn app:app --host 127.0.0.1 --port 8000
+```
+
+Dans [Swagger](http://127.0.0.1:8000/docs), ouvrir **POST /predict → Try it out**, coller le contenu de [examples/patient.json](examples/patient.json) puis cliquer sur **Execute**. La réponse attendue est HTTP 200 avec `probability`, `prediction`, trois contributions dans `top_3` et le même `run_id` que celui affiché par l’entraînement. L’API charge le dernier run terminé au démarrage. Après un nouvel entraînement, redémarrer Uvicorn pour servir le nouveau run.
+
+### 3. Consulter le monitoring
+
+| Fichier généré | Contenu |
 |---|---|
-| MLflow · `global/summary.png` | Importance globale des variables |
-| MLflow · `reference/local_example.json` | Contributions complètes pour un exemple |
-| `reports/control_psi_ks.csv` | Comparaison avec le lot témoin |
-| `reports/shifted_psi_ks.csv` | Comparaison après perturbation |
-| `reports/shap_drift.html` | Visualisation Evidently des distributions SHAP |
-| `reports/holdout_performance.html` | Métriques Evidently sur le test étiqueté |
-| `reports/performance.json` | AUC, accuracy et F1 avec le run correspondant |
+| `reports/shap_drift.html` | Rapport Evidently sur les distributions SHAP |
+| `reports/control_psi_ks.csv` | PSI et KS sur le scénario témoin |
+| `reports/shifted_psi_ks.csv` | PSI et KS après modification des entrées |
+| `reports/holdout_performance.html` | Rapport Evidently sur le jeu de test intact |
+| `reports/performance.json` | AUC, accuracy, F1 et identifiant du run |
 
-Le seuil PSI de 0,25 est une convention de démonstration. Le test KS utilise une correction de Bonferroni sur les 13 variables. Avec de petits lots et des valeurs SHAP pouvant se répéter, les alertes servent à examiner un changement. Evidently applique ses propres tests par défaut, ce qui peut produire des alertes différentes des CSV. L'expérience illustre la détection d'une dérive des explications. Établir qu'elle précède une baisse réelle de performance demanderait des données longitudinales étiquetées.
+## Architecture et choix techniques
 
-## Confidentialité, traçabilité et conformité
+```mermaid
+flowchart TD
+    A["UCI Cleveland"] --> B["Entraînement XGBoost et TreeSHAP"]
+    B --> C["MLflow et SQLite"]
+    C --> D["FastAPI · Prédiction expliquée"]
+    C --> E["PSI, KS et rapports Evidently"]
+```
 
-Le dataset pédagogique public suffit pour la démonstration. Pour un usage clinique, documenter les bases légales et exigences réglementaires applicables avec les responsables compétents. Restreindre l'accès au stockage et aux journaux, fixer une durée de conservation et limiter les données enregistrées aux informations nécessaires à l'audit. Le prototype stocke des entrées Cleveland publiques à des fins de reproductibilité. En exploitation, un identifiant d'événement et la version du modèle permettent de relier une prédiction à son modèle, son explainer et sa configuration. Évaluer la généralisation, la calibration et les écarts de performance entre sous-groupes avant tout usage clinique. Une contribution SHAP décrit le comportement du modèle sur une entrée. Elle ne permet pas d'établir une cause médicale.
+- **Données et évaluation.** Le dataset contient 303 observations réparties en trois lots stratifiés de 181, 61 et 61 observations pour l’entraînement, la référence SHAP et le test. La classe positive correspond à `num > 0`. XGBoost gère les valeurs manquantes. Les variables catégorielles conservent les codes numériques du jeu d’origine.
+- **Explications.** TreeSHAP attribue des contributions signées au score de chaque observation. La sigmoïde de la valeur de base augmentée des **13 contributions** redonne la probabilité. Le top 3 est trié par valeur absolue. Le résumé global agrège la valeur absolue des contributions sur le lot de référence.
+- **Versionnement.** Le modèle est enregistré dans le registre MLflow. L’explainer est sérialisé avec Cloudpickle et conservé comme artefact du même run. L’API recharge la paire depuis ce stockage local de confiance. La variable `HEART_RUN_ID` permet de fixer un run précis.
+- **Dérive.** Le scénario perturbé diminue `thalach` et augmente `oldpeak` sur une copie du lot de test. Le PSI mesure l’écart entre des fréquences par intervalle. Le test KS compare les distributions cumulées et applique une correction de Bonferroni sur les 13 variables. Le seuil PSI de 0,25 sert à cette démonstration. Evidently applique ses propres tests par défaut.
+- **Tests et CI.** Les tests vérifient la stabilité des contributions et du classement après rechargement, la cohérence entre SHAP et la probabilité, la réponse de l’API et la détection d’une dérive simulée. Le workflow GitHub Actions exécute la suite pytest sous Ubuntu avec Python 3.11 à chaque push et pull request.
+
+## Résultats observés
+
+Sur une exécution locale Windows, le modèle obtient sur les 61 observations de test une **ROC AUC de 0,909**, une **accuracy de 80,3 %** et un **F1 de 0,778**. Pour la requête exemple, l’API renvoie **18,77 %** pour la classe positive et une décision de classe 0 au seuil de 0,50. `thal` (−0,919) et `ca` (−0,883) diminuent le score, tandis que `cp` (+0,740) l’augmente.
+
+Dans le scénario simulé, **PSI et KS signalent tous deux `oldpeak` et `thalach`**. Les chiffres peuvent varier selon l’environnement d’exécution. Le [rapport du projet](RAPPORT.md) présente une exécution de référence sous Linux.
+
+## Limites du prototype
+
+Les résultats portent sur un petit jeu de données public et une dérive simulée. Une alerte SHAP indique un changement dans les contributions du modèle. Mesurer une dégradation de performance demande des observations récentes étiquetées. Les valeurs SHAP décrivent le comportement du modèle sur ses entrées. Toute utilisation clinique demanderait une validation externe, une évaluation de la calibration et des sous-groupes, et des règles d’accès et de conservation adaptées aux données de santé.
+
+## Fichiers principaux
+
+| Fichier | Rôle |
+|---|---|
+| [train.py](train.py) | Entraînement, évaluation et journalisation MLflow |
+| [app.py](app.py) | Validation des entrées et prédiction expliquée |
+| [monitoring/drift_report.py](monitoring/drift_report.py) | Simulation et rapports PSI, KS et Evidently |
+| [tests/test_shap_consistency.py](tests/test_shap_consistency.py) | Tests de cohérence, d’API et de monitoring |
+| [.github/workflows/ci.yml](.github/workflows/ci.yml) | Vérification automatique des tests sous Ubuntu |
 
 ## Source des données
 
-Janosi, A., Steinbrunn, W., Pfisterer, M. et Detrano, R. (1989). *Heart Disease*. UCI Machine Learning Repository, DOI 10.24432/C52P4X, CC BY 4.0. Sous-ensemble Cleveland, fichier original inchangé. La conversion de la cible et la gestion des valeurs manquantes sont réalisées en mémoire. [Source UCI](https://doi.org/10.24432/C52P4X) · [Licence](https://creativecommons.org/licenses/by/4.0/).
-
-## Dépôt GitHub
-
-Créer un dépôt vide dans GitHub puis remplacer l'URL dans `git remote add origin`. Exécuter ces commandes depuis la racine du projet.
-
-```powershell
-git init
-git add .
-git commit -m "Add explainable heart disease MLOps pipeline"
-git branch -M main
-git remote add origin https://github.com/TON-COMPTE/heart-mlops.git
-git push -u origin main
-```
-
-L'onglet **Actions** affiche la vérification après le push. Les résultats locaux sont reproductibles avec les commandes du README et les fichiers SQLite, artefacts MLflow et rapports générés sont ignorés par Git.
+Janosi, A., Steinbrunn, W., Pfisterer, M. et Detrano, R. (1989). *Heart Disease*. UCI Machine Learning Repository. Le fichier original du sous-ensemble Cleveland est fourni dans `data/processed.cleveland.data`. [Dataset UCI](https://doi.org/10.24432/C52P4X) · [Licence CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
